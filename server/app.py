@@ -1,4 +1,4 @@
-from flask import Flask, request, jsonify, make_response, send_from_directory
+from flask import Flask, request, jsonify, make_response, send_from_directory, session
 import sqlite3
 import bcrypt
 import os
@@ -8,11 +8,31 @@ import random
 import string
 import threading
 import hashlib
+import hmac
+import functools
 import re
-from datetime import datetime
+from datetime import datetime, timedelta
 from game_bots import create_bot
 import csv
 import io
+from itsdangerous import URLSafeTimedSerializer
+
+def load_env_file(path):
+    """Minimal .env loader: KEY=VALUE lines, '#' comments, no override of existing env."""
+    if not os.path.exists(path):
+        return
+    with open(path, 'r', encoding='utf-8') as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith('#') or '=' not in line:
+                continue
+            key, _, val = line.partition('=')
+            key = key.strip()
+            val = val.strip().strip('"').strip("'")
+            if key and key not in os.environ:
+                os.environ[key] = val
+
+load_env_file(os.path.join(os.path.dirname(os.path.abspath(__file__)), '.env'))
 
 def get_storage_dir():
     prod_path = '/home/ubuntu/haifa_project/server/storage'
@@ -85,7 +105,12 @@ import sys
 #sys.stderr = sys.stdout
 
 app = Flask(__name__, static_folder='../client', static_url_path='')
-app.secret_key = 'super-secret-key-123'
+app.secret_key = os.environ.get('SECRET_KEY') or os.urandom(32)
+app.config.update(
+    SESSION_COOKIE_HTTPONLY=True,
+    SESSION_COOKIE_SAMESITE='Lax',
+    PERMANENT_SESSION_LIFETIME=timedelta(days=7)
+)
 
 from flask_socketio import SocketIO, emit, join_room, leave_room
 socketio = SocketIO(app, cors_allowed_origins='*', async_mode='threading')
@@ -310,7 +335,30 @@ def migrate_anon_ids():
 migrate_anon_ids()
 
 user_sockets = {}  # username -> socket session id (sid)
+admin_sids = set()  # socket sids authenticated as admin
 rooms = {}  # password -> {'waiting': [], 'active': {}, 'settings': {'num_sessions': 10}}
+
+def admin_required(f):
+    """Guard admin-only HTTP routes behind the signed session cookie."""
+    @functools.wraps(f)
+    def wrapper(*args, **kwargs):
+        if not session.get('is_admin'):
+            return jsonify({'error': 'Admin authentication required'}), 401
+        return f(*args, **kwargs)
+    return wrapper
+
+def make_admin_token():
+    return URLSafeTimedSerializer(app.secret_key, salt='admin').dumps('admin')
+
+def check_admin_token(token):
+    if not token:
+        return False
+    try:
+        URLSafeTimedSerializer(app.secret_key, salt='admin').loads(token, max_age=7*24*3600)
+        return True
+    except Exception:
+        return False
+
 MATCH_POOL_SIZE = 6  # players per matchmaking batch before the pool fires instantly
 
 def emit_to_user(username, event, data):
@@ -353,7 +401,11 @@ def sync_active_game_for_user(username):
 
 
 @socketio.on('admin_join')
-def handle_admin_join():
+def handle_admin_join(data):
+    data = data or {}
+    if not check_admin_token(data.get('token')):
+        return
+    admin_sids.add(request.sid)
     join_room('admin_room')
 
 # Default PrisonerDilemma sessions. Replace with Excel data import if needed.
@@ -398,6 +450,7 @@ def prison_matrix_for_player(session, player):
 
 
 @app.route('/prison/results', methods=['GET'])
+@admin_required
 def prison_results():
     db = get_db()
     rows = db.execute('SELECT * FROM prison_games ORDER BY id DESC LIMIT 100').fetchall()
@@ -405,10 +458,12 @@ def prison_results():
     return jsonify([dict(r) for r in rows])
 
 @app.route('/prison/sessions', methods=['GET'])
+@admin_required
 def prison_sessions_api():
     return jsonify(prison_sessions)
 
 @app.route('/create_room', methods=['POST'])
+@admin_required
 def create_room():
     data = request.get_json()
     password = data.get('password')
@@ -469,6 +524,7 @@ def create_room():
     return jsonify({'message': 'Room created'})
 
 @app.route('/get_rooms', methods=['GET'])
+@admin_required
 def get_rooms():
     db = None
     room_list = []
@@ -549,6 +605,7 @@ def get_rooms():
     return jsonify(room_list)
 
 @app.route('/get_past_files', methods=['GET'])
+@admin_required
 def get_past_files():
     db = None
     try:
@@ -561,6 +618,7 @@ def get_past_files():
         if db: db.close()
 
 @app.route('/get_live_inputs', methods=['GET'])
+@admin_required
 def get_live_inputs():
     db = None
     try:
@@ -595,6 +653,7 @@ def get_live_inputs():
         if db: db.close()
 
 @app.route('/export_chained_live_inputs', methods=['GET'])
+@admin_required
 def export_chained_live_inputs():
     db = None
     try:
@@ -657,6 +716,7 @@ def export_chained_live_inputs():
         if db: db.close()
 
 @app.route('/get_storage_files', methods=['GET'])
+@admin_required
 def get_storage_files():
     results = []
     base_dir = get_storage_dir()
@@ -682,6 +742,7 @@ def get_storage_files():
     return jsonify(results)
 
 @app.route('/download_storage_file', methods=['GET'])
+@admin_required
 def download_storage_file():
     rel_path = request.args.get('path', '')
     if not rel_path or '..' in rel_path or rel_path.startswith('/'):
@@ -696,6 +757,7 @@ def download_storage_file():
     return send_from_directory(directory, filename, as_attachment=True)
 
 @app.route('/get_room_logs', methods=['POST'])
+@admin_required
 def get_room_logs():
     data = request.get_json()
     password = data.get('password')
@@ -737,6 +799,7 @@ def get_room_logs():
     return jsonify({'password': password, 'logs': logs})
 
 @app.route('/delete_room', methods=['POST'])
+@admin_required
 def delete_room():
     data = request.get_json()
     password = data.get('password')
@@ -758,6 +821,7 @@ def delete_room():
     return jsonify({'message': 'Room deleted'})
 
 @app.route('/terminate_game', methods=['POST'])
+@admin_required
 def terminate_game():
     data = request.get_json()
     game_id = data.get('game_id')
@@ -784,6 +848,7 @@ def terminate_game():
     return jsonify({'error': 'Game not found'}), 404
 
 @app.route('/get_identity_map_csv', methods=['GET'])
+@admin_required
 def get_identity_map_csv():
     db = None
     try:
@@ -871,6 +936,7 @@ def get_leaderboard():
         if db: db.close()
 
 @app.route('/get_class_leaderboard_csv', methods=['GET'])
+@admin_required
 def get_class_leaderboard_csv():
     class_code = request.args.get('class_code')
     db = None
@@ -901,6 +967,7 @@ def get_class_leaderboard_csv():
         if db: db.close()
 
 @app.route('/get_room_leaderboard_csv', methods=['GET'])
+@admin_required
 def get_room_leaderboard_csv():
     class_code = request.args.get('class_code')
     room_pwd = request.args.get('room_password')
@@ -944,6 +1011,7 @@ def get_room_leaderboard_csv():
         if db: db.close()
 
 @app.route('/update_room_settings', methods=['POST'])
+@admin_required
 def update_room_settings():
     data = request.get_json()
     password = data.get('password')
@@ -994,6 +1062,7 @@ def update_room_settings():
         if db: db.close()
 
 @app.route('/update_room_file', methods=['POST'])
+@admin_required
 def update_room_file():
     data = request.get_json()
     password = data.get('password')
@@ -1041,6 +1110,7 @@ def update_room_file():
         if db: db.close()
 
 @app.route('/toggle_room_lock', methods=['POST'])
+@admin_required
 def toggle_room_lock():
     data = request.get_json()
     password = data.get('password')
@@ -1066,6 +1136,7 @@ def toggle_room_lock():
         if db: db.close()
 
 @app.route('/update_room_max_games', methods=['POST'])
+@admin_required
 def update_room_max_games():
     data = request.get_json()
     password = data.get('password')
@@ -1097,7 +1168,7 @@ def signup():
     
     if not username or not password:
         return jsonify({'error': 'Username and password required'}), 400
-    if username == 'NIS':
+    if username and username in [os.environ.get('ADMIN_USERNAME'), os.environ.get('BOOMER_USERNAME')]:
         return jsonify({'error': 'Username not allowed'}), 400
     if not security_house or not security_birth or not security_phone:
         return jsonify({'error': 'All security questions are required'}), 400
@@ -1168,6 +1239,7 @@ def reset_password():
         if db: db.close()
 
 @app.route('/create_class_code', methods=['POST'])
+@admin_required
 def create_class_code():
     data = request.get_json()
     code = data.get('code', '').strip()
@@ -1188,6 +1260,7 @@ def create_class_code():
         if db: db.close()
 
 @app.route('/delete_class_code', methods=['POST'])
+@admin_required
 def delete_class_code():
     data = request.get_json()
     code = data.get('code', '').strip()
@@ -1203,6 +1276,7 @@ def delete_class_code():
         if db: db.close()
 
 @app.route('/get_class_codes', methods=['GET'])
+@admin_required
 def get_class_codes():
     db = None
     try:
@@ -1238,15 +1312,24 @@ def login():
     username = data.get('username')
     password = data.get('password')
     db = get_db()
-    
-    if username == 'BOOMER' and password == 'ILAN':
+
+    boomer_user = os.environ.get('BOOMER_USERNAME')
+    boomer_pass = os.environ.get('BOOMER_PASSWORD')
+    if boomer_user and boomer_pass and username == boomer_user and hmac.compare_digest(str(password or ''), boomer_pass):
+        session.pop('is_admin', None)
         db.close()
-        return jsonify({'message': 'Logged in', 'user': {'id': -1, 'username': 'BOOMER', 'role': 'boomer'}})
-    
-    if username == 'NIS' and password == 'NIS5760':
+        return jsonify({'message': 'Logged in', 'user': {'id': -1, 'username': boomer_user, 'role': 'boomer'}})
+
+    admin_user = os.environ.get('ADMIN_USERNAME')
+    admin_pass = os.environ.get('ADMIN_PASSWORD')
+    if admin_user and admin_pass and username == admin_user and hmac.compare_digest(str(password or ''), admin_pass):
+        session.clear()
+        session['is_admin'] = True
+        session.permanent = True
         db.close()
-        return jsonify({'message': 'Logged in', 'user': {'id': 0, 'username': 'NIS', 'role': 'admin'}})
-        
+        return jsonify({'message': 'Logged in', 'admin_token': make_admin_token(),
+                        'user': {'id': 0, 'username': admin_user, 'role': 'admin'}})
+
     try:
         user = db.execute('SELECT * FROM users WHERE username = ?', (username,)).fetchone()
         if not user or not bcrypt.checkpw(password.encode('utf-8'), user['password']):
@@ -1257,13 +1340,20 @@ def login():
         db.close()
         if is_banned:
             return jsonify({'error': 'This account has been banned from the platform.'}), 403
-            
+
+        session.pop('is_admin', None)
         return jsonify({'message': 'Logged in', 'user': {'id': user['id'], 'username': user['username'], 'role': 'player'}})
     except Exception as e:
         if db: db.close()
         return jsonify({'error': f'Database error: {str(e)}'}), 500
 
+@app.route('/logout', methods=['POST'])
+def logout():
+    session.clear()
+    return jsonify({'message': 'Logged out'})
+
 @app.route('/get_players', methods=['POST'])
+@admin_required
 def get_players():
     db = None
     try:
@@ -1288,7 +1378,7 @@ def get_players():
         players = []
         for u in users:
             name = u['username']
-            if name in ['BOOMER', 'NIS']: continue
+            if name in [os.environ.get('ADMIN_USERNAME'), os.environ.get('BOOMER_USERNAME')]: continue
             p_hist = history_by_user.get(name, {'rooms': set(), 'classes': set()})
             p_bans = bans_by_user.get(name, [])
             
@@ -1343,6 +1433,7 @@ def get_players():
         if db: db.close()
 
 @app.route('/admin_close_player_session', methods=['POST'])
+@admin_required
 def admin_close_player_session():
     data = request.get_json()
     username = data.get('username')
@@ -1362,6 +1453,7 @@ def admin_close_player_session():
         return jsonify({'message': f'Session terminated for {username}'})
 
 @app.route('/ban_player_custom', methods=['POST'])
+@admin_required
 def ban_player_custom():
     data = request.get_json()
     username = data.get('username')
@@ -1382,6 +1474,7 @@ def ban_player_custom():
         if db: db.close()
 
 @app.route('/revoke_ban', methods=['POST'])
+@admin_required
 def revoke_ban():
     data = request.get_json()
     ban_id = data.get('ban_id')
@@ -2591,6 +2684,7 @@ def calculate_block_scores(game, room, room_pw):
         if db: db.close()
 
 @app.route('/update_room_dd_split', methods=['POST'])
+@admin_required
 def update_room_dd_split():
     data = request.get_json()
     password = data.get('password')
@@ -2609,6 +2703,7 @@ def update_room_dd_split():
         if db: db.close()
 
 @app.route('/update_room_blocks', methods=['POST'])
+@admin_required
 def update_room_blocks():
     data = request.get_json()
     password = data.get('password')
@@ -2627,6 +2722,7 @@ def update_room_blocks():
         if db: db.close()
 
 @app.route('/update_room_disconnect_timeout', methods=['POST'])
+@admin_required
 def update_room_disconnect_timeout():
     data = request.get_json()
     password = data.get('password')
@@ -2715,6 +2811,7 @@ def archive_and_wipe_logs():
         if db: db.close()
 
 @app.route('/archive_logs_now', methods=['POST'])
+@admin_required
 def api_archive_logs_now():
     count = archive_and_wipe_logs()
     return jsonify({'success': True, 'archived_count': count})
@@ -2749,6 +2846,7 @@ def handle_register(data):
 @socketio.on('disconnect')
 def handle_disconnect():
     sid = request.sid
+    admin_sids.discard(sid)
     username = None
     for u, s in list(user_sockets.items()):
         if s == sid:
@@ -3049,6 +3147,8 @@ def handle_leave_game(data):
 
 @socketio.on('admin_terminate_game')
 def handle_admin_terminate_game(data):
+    if request.sid not in admin_sids:
+        return
     password = data.get('password')
     game_id = data.get('game_id')
     with game_lock:
@@ -3061,4 +3161,4 @@ def handle_admin_terminate_game(data):
             socketio.emit('admin_update', {'type': 'room_state_change'}, room='admin_room')
 
 if __name__ == '__main__':
-    socketio.run(app, host='0.0.0.0', port=5000, debug=True, allow_unsafe_werkzeug=True)
+    socketio.run(app, host='0.0.0.0', port=5000, debug=os.environ.get('HAIFA_DEBUG') == '1', allow_unsafe_werkzeug=True)

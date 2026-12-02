@@ -39,7 +39,7 @@ The animation timing is critical for the "Dilemma Street" experience:
 ---
 
 ## 5. Administrative Dashboard (NIS Authenticated)
-Admins (Credentials: `NIS` / `NIS5760`) have full control over the environment:
+Admins (credentials configured via server/.env (ADMIN_USERNAME / ADMIN_PASSWORD)) have full control over the environment:
 *   **Matrix Management**: Upload `.xlsx` files to define round-by-round points. Expected keys: `AA1, AA2, AB1, AB2, BA1, BA2, BB1, BB2`.
 *   **Bot Configuration**: 
     *   Toggle specific bots: **Random**, **CBot** (Always Cooperate), **Tit-For-Tat**, etc.

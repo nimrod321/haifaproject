@@ -1012,6 +1012,20 @@
     <script>
 
         let selectedMove = null, currentGid = null, currentUsername = null, currentUserRole = null, choiceLocked = false, sessionTotalScore = 0;
+        let adminToken = null;
+
+        // Admin session-expiry handling: any admin fetch returning 401 logs the admin out
+        const _origFetch = window.fetch;
+        window.fetch = async function(...args) {
+            const res = await _origFetch.apply(this, args);
+            const url = (typeof args[0] === 'string') ? args[0] : (args[0] && args[0].url) || '';
+            if (res.status === 401 && currentUserRole === 'admin' && !url.endsWith('/login')) {
+                customAlert('Admin session expired, please log in again');
+                logoutPlayer();
+                throw new Error('Admin session expired');
+            }
+            return res;
+        };
         let currentClassCode = '';
         let currentRoomPassword = '';
         let currentBotWaitTime = 10;
@@ -1038,6 +1052,7 @@
 
         function logoutPlayer() {
             sessionStorage.removeItem('haifa_session');
+            try { fetch('/logout', { method: 'POST' }); } catch(e) {}
             location.reload();
         }
 
@@ -1055,7 +1070,7 @@
                 }
             }
             if (currentUserRole === 'admin') {
-                socket.emit('admin_join');
+                socket.emit('admin_join', { token: adminToken });
             }
         });
 
@@ -1316,7 +1331,7 @@
                 const data = await res.json(); 
                 hideLoading();
                 if (res.ok) { 
-                    currentUsername = u; currentUserRole = data.user.role; document.getElementById('auth').classList.add('hidden');
+                    currentUsername = u; currentUserRole = data.user.role; adminToken = data.admin_token || null; document.getElementById('auth').classList.add('hidden');
                     registerSocket();
                     // Start HTTP ping for presence tracking
                     /*setInterval(async () => {
@@ -1325,7 +1340,7 @@
                         } catch(e) {}
                     }, 10000);*/
                     if(currentUserRole === 'admin') { 
-                        socket.emit('admin_join');
+                        socket.emit('admin_join', { token: adminToken });
                         document.body.style.background = '#6d4c41'; // Oak brown solid color
                         document.getElementById('admin-panel').classList.remove('hidden'); 
                         switchAdminSidebar('dashboard');
@@ -1363,6 +1378,7 @@
                         sessionStorage.setItem('haifa_session', JSON.stringify({
                             username: currentUsername,
                             role: currentUserRole,
+                            adminToken: adminToken,
                             classCode: currentClassCode,
                             roomPassword: currentRoomPassword
                         }));
@@ -3241,11 +3257,12 @@ async function tutSubmitChoice() {
                     if (sess && sess.username) {
                         currentUsername = sess.username;
                         currentUserRole = sess.role || 'player';
+                        adminToken = sess.adminToken || null;
                         currentClassCode = sess.classCode || '';
                         currentRoomPassword = sess.roomPassword || '';
                         registerSocket();
                         if (currentUserRole === 'admin') {
-                            socket.emit('admin_join');
+                            socket.emit('admin_join', { token: adminToken });
                             document.body.style.background = '#6d4c41';
                             document.getElementById('admin-panel').classList.remove('hidden');
                             switchAdminSidebar('dashboard');

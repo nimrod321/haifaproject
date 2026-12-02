@@ -8,5 +8,6 @@ server/venv/
 LightsailDefaultKey-eu-central-1.pem
 *.pyc
 server_log.txt
+server/.env
 server/storage/
 .idea/
