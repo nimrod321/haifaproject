@@ -1646,8 +1646,32 @@ def pool_key(room_type, class_code):
     """Pool grouping: ADJACENT rooms batch per class, MIXED/MERGE share one pool."""
     return class_code if room_type == 'ADJACENT' else ''
 
-def fire_pool(room, password, key):
-    """Atomically drain one waiting pool and pair it off. Called with game_lock held."""
+def reset_pool_timer(room, password, key):
+    """(Re)start the pool timer; only the latest generation may fire. Called with game_lock held."""
+    wait_time = int(room['settings'].get('bot_wait_time', 10))
+    timers = room.setdefault('pool_timers', {})
+    gen, old_timer = timers.get(key, (0, None))
+    if old_timer:
+        old_timer.cancel()
+    gen += 1
+
+    def pool_timeout(pw, k, g):
+        with game_lock:
+            if pw not in rooms:
+                return
+            r = rooms[pw]
+            if r.get('pool_timers', {}).get(k, (0, None))[0] == g:
+                fire_pool(r, pw, k, from_timer=True)
+
+    t = threading.Timer(wait_time, pool_timeout, args=[password, key, gen])
+    t.daemon = True
+    timers[key] = (gen, t)
+    t.start()
+
+def fire_pool(room, password, key, from_timer=False):
+    """Atomically drain one waiting pool and pair it off. Called with game_lock held.
+    Unpairable leftovers get bots when fired by timer (from_timer=True); on a
+    full-pool fire they go back to waiting with a fresh timer instead."""
     room_type = room['settings'].get('room_type', 'MIXED')
     pool = [p for p in room['waiting'] if pool_key(room_type, p.get('class_code', '')) == key]
     if not pool:
@@ -1696,10 +1720,15 @@ def fire_pool(room, password, key):
         room['active'][game_id]['class_codes'] = {a['username']: a.get('class_code', ''), b['username']: b.get('class_code', '')}
         emit_to_user(a['username'], 'queue_matched', gd_a)
         emit_to_user(b['username'], 'queue_matched', gd_b)
-    for p in singles:
-        game_id, game_data = start_game_human_vs_bot(room, p['username'], password)
-        room['active'][game_id]['class_codes'] = {p['username']: p.get('class_code', '')}
-        emit_to_user(p['username'], 'queue_matched', game_data)
+    if from_timer:
+        for p in singles:
+            game_id, game_data = start_game_human_vs_bot(room, p['username'], password)
+            room['active'][game_id]['class_codes'] = {p['username']: p.get('class_code', '')}
+            emit_to_user(p['username'], 'queue_matched', game_data)
+    elif singles:
+        # Full-pool fire: unpairable leftovers wait for more joiners before botting
+        room['waiting'].extend(singles)
+        reset_pool_timer(room, password, key)
     socketio.emit('admin_update', {'type': 'room_state_change'}, room='admin_room')
 
 @app.route('/submit_choice', methods=['POST'])
@@ -2838,25 +2867,7 @@ def handle_join_queue(data):
         if len(pool) >= MATCH_POOL_SIZE:
             fire_pool(room, password, key)
         else:
-            # Reset the pool timer; only the latest generation may fire
-            timers = room.setdefault('pool_timers', {})
-            gen, old_timer = timers.get(key, (0, None))
-            if old_timer:
-                old_timer.cancel()
-            gen += 1
-
-            def pool_timeout(pw, k, g):
-                with game_lock:
-                    if pw not in rooms:
-                        return
-                    r = rooms[pw]
-                    if r.get('pool_timers', {}).get(k, (0, None))[0] == g:
-                        fire_pool(r, pw, k)
-
-            t = threading.Timer(wait_time, pool_timeout, args=[password, key, gen])
-            t.daemon = True
-            timers[key] = (gen, t)
-            t.start()
+            reset_pool_timer(room, password, key)
 
 @socketio.on('submit_choice')
 def handle_submit_choice(data):
