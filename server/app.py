@@ -1477,7 +1477,8 @@ def ensure_room_loaded(password):
         db = get_db()
         row = db.execute('SELECT * FROM prison_rooms WHERE password = ?', (password,)).fetchone()
         if row:
-            rooms[password] = {
+            # setdefault: concurrent first joins must not overwrite a room another request already loaded
+            rooms.setdefault(password, {
                 'waiting': [],
                 'active': {},
                 'sessions': json.loads(row['custom_sessions']) if row['custom_sessions'] else None,
@@ -1494,7 +1495,7 @@ def ensure_room_loaded(password):
                     'leaderboard_type': row['leaderboard_type'] if 'leaderboard_type' in row.keys() and row['leaderboard_type'] else 'last_game',
                 },
                 'last_join_time': 0
-            }
+            })
             return True
     except Exception as e:
         print("DB Load Error:", e)
