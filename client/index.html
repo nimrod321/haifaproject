@@ -454,63 +454,13 @@
 </head>
 
 <body>
-    <!-- ISLAND UIS -->
-    <!-- Shop UI -->
-    <div id="island-shop-ui" class="hidden" style="position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: #2c3e50; padding: 20px; border-radius: 10px; border: 2px solid #ecf0f1; z-index: 1000; width: 400px; box-shadow: 0 0 20px rgba(0,0,0,0.8);">
-        <h3 style="color: #f1c40f; margin-top:0;">Mainland Store</h3>
-        <p style="color: white; font-size:18px;">Your Coins: <span id="shop-coins" style="color:#f1c40f; font-weight:bold;">0</span></p>
-        <div id="shop-items" style="display: flex; gap: 10px; margin-bottom: 20px;">
-            <div style="background: #34495e; padding: 15px; border-radius: 5px; cursor: pointer; text-align: center; color: white; transition: background 0.2s; width:50%;" onmouseover="this.style.background='#3b5998'" onmouseout="this.style.background='#34495e'" onclick="islandEngine.buyItem('house', 500)">
-                <div style="font-size:30px; margin-bottom:5px;">🏠</div>
-                <div>House (500)</div>
-            </div>
-            <div style="background: #34495e; padding: 15px; border-radius: 5px; cursor: pointer; text-align: center; color: white; transition: background 0.2s; width:50%;" onmouseover="this.style.background='#3b5998'" onmouseout="this.style.background='#34495e'" onclick="islandEngine.buyItem('bench', 100)">
-                <div style="font-size:30px; margin-bottom:5px;">🪑</div>
-                <div>Bench (100)</div>
-            </div>
-        </div>
-        <button style="width:100%; padding:10px; background:#e74c3c; border:none; border-radius:5px; color:white; font-size:16px; cursor:pointer;" onclick="document.getElementById('island-shop-ui').classList.add('hidden')">Close Store</button>
-    </div>
-
-    <!-- Inventory UI -->
-    <div id="island-inventory-ui" class="hidden" style="position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: #2c3e50; padding: 20px; border-radius: 10px; border: 2px solid #ecf0f1; z-index: 1000; width: 400px; box-shadow: 0 0 20px rgba(0,0,0,0.8);">
-        <h3 style="color: #f1c40f; margin-top:0;">Build Mode</h3>
-        <p style="color:white; margin-top:0; font-size:14px;">Select an item from your inventory to place it here:</p>
-        <div id="inventory-items" style="display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 20px; color: white; min-height: 50px;">
-            <!-- populates dynamically -->
-        </div>
-        <button style="width:100%; padding:10px; background:#95a5a6; border:none; border-radius:5px; color:white; font-size:16px; cursor:pointer;" onclick="document.getElementById('island-inventory-ui').classList.add('hidden')">Cancel</button>
-    </div>
-
-    <!-- Ferry UI -->
-    <div id="island-ferry-ui" class="hidden" style="position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); background: #2c3e50; padding: 20px; border-radius: 10px; border: 2px solid #ecf0f1; z-index: 1000; width: 400px; box-shadow: 0 0 20px rgba(0,0,0,0.8);">
-        <h3 style="color: #f1c40f; margin-top:0;">Ferry Port</h3>
-        <p style="color: white; margin-top:0; font-size:14px;">Who would you like to visit?</p>
-        <div id="ferry-friends" style="display: flex; flex-direction: column; gap: 10px; margin-bottom: 20px; color: white; max-height: 200px; overflow-y: auto;">
-            <!-- populates dynamically -->
-        </div>
-        <button style="width:100%; padding:10px; background:#e74c3c; border:none; border-radius:5px; color:white; font-size:16px; cursor:pointer;" onclick="document.getElementById('island-ferry-ui').classList.add('hidden')">Nevermind</button>
-    </div>
     <div id="custom-alert-box"></div>
     <div id="loading-overlay" style="position: fixed; inset: 0; background: rgba(0,0,0,0.9); z-index: 9999; display: none; align-items: center; justify-content: center; flex-direction: column;">
         <div style="border: 8px solid rgba(255,255,255,0.1); border-top: 8px solid #f1c40f; border-radius: 50%; width: 70px; height: 70px; animation: spin 1s linear infinite; margin-bottom: 20px;"></div>
         <h1 id="loading-text">Loading...</h1>
     </div>
 
-    <canvas id="island-canvas" style="display:none; position:fixed; inset:0; z-index:100;"></canvas>
-    <div id="island-ui" style="display:none; position:fixed; inset:0; z-index:101; pointer-events:none;">
 
-        <div id="island-prompt" style="position:absolute; bottom:50px; left:50%; transform:translateX(-50%); background:rgba(0,0,0,0.7); padding:10px 20px; border-radius:10px; color:white; font-size:24px; display:none;"></div>
-    </div>
-    
-    <div id="island-room-overlay" style="display:none; position:fixed; inset:0; z-index:102; background:rgba(0,0,0,0.8); align-items:center; justify-content:center;">
-        <div class="glass-panel" style="pointer-events:all; padding: 30px;">
-            <h2>Enter Public Island Room Code</h2>
-            <input type="password" id="island-room-input" placeholder="Room Code">
-            <button onclick="travelToRoom()">Travel</button>
-            <button class="btn-danger" onclick="document.getElementById('island-room-overlay').style.display='none'">Cancel</button>
-        </div>
-    </div>
 
     <div class="container">
         <h1>Simplegames</h1>
@@ -557,7 +507,7 @@
             </div>
         </div>
         
-        <!-- Player Lobby (class code + room entry for non-BOOMER users) -->
+        <!-- Player Lobby (class code + room entry) -->
         <div id="player-lobby" class="hidden">
             <!-- Welcome Menu Screen (between login and class code) -->
             <div id="welcome-menu-section" class="glass-panel">
@@ -1299,30 +1249,6 @@
             }, 3500);
         }
 
-        async function travelToRoom() {
-            const pw = document.getElementById('island-room-input').value;
-            if(!pw) return customAlert("Please enter a room code.");
-            showLoading("Traveling...");
-            try {
-                const res = await fetch('/enter_room', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({password: pw})
-                });
-                const data = await res.json();
-                hideLoading();
-                if(res.ok) {
-                    document.getElementById('island-room-overlay').style.display = 'none';
-                    islandEngine.loadPublicIsland(pw);
-                } else {
-                    customAlert(data.error || "Invalid Room Code!");
-                }
-            } catch(e) { 
-                hideLoading();
-                console.error(e); 
-            }
-        }
-
         async function login() {
             const u = document.getElementById('login-username').value, p = document.getElementById('login-password').value;
             showLoading('Logging in...');
@@ -1348,11 +1274,7 @@
                         loadAdminRooms(); 
                         loadAdminPlayers(); 
                         loadAdminClassCodes();
-                    } else if(currentUserRole === 'boomer') {
-                        // BOOMER sees the full island experience
-                        islandEngine.loadPrivateIsland(currentUsername); 
-                        loadTotalCoins();
-                    } else { 
+                    } else {
                         // Regular player: check for active game first, then show class code entry
                         loadTotalCoins();
                         try {
@@ -2306,32 +2228,7 @@
             }
         }
 
-        async function enterMatchmaking(roomCode) {
-            islandEngine.hide();
-            document.getElementById('auth').classList.add('hidden');
-            document.getElementById('prison-join-form').classList.add('hidden');
-            document.getElementById('game').classList.remove('hidden');
-            document.getElementById('room-lobby').classList.remove('hidden');
-            document.getElementById('prison-password').value = roomCode;
-            currentRoomPassword = roomCode;
-            if (document.getElementById('room-lobby-title')) document.getElementById('room-lobby-title').innerText = 'Room ' + roomCode;
-            if (document.getElementById('game-room-title')) document.getElementById('game-room-title').innerText = 'Room ' + roomCode;
-            try {
-                const res = await fetch('/enter_room', {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({password: roomCode})
-                });
-                if(res.ok) {
-                    const data = await res.json();
-                    if(data.bot_wait_time !== undefined) currentBotWaitTime = Number(data.bot_wait_time);
-                }
-            } catch(e) {}
-            queueForGame();
-        }
-        
-
-        async function queueForGame() { 
+        async function queueForGame() {
             const pw = document.getElementById('prison-password').value || currentRoomPassword; 
             currentRoomPassword = pw;
             document.getElementById('start-game-btn').style.display = 'none';
@@ -2615,7 +2512,7 @@
             const filterUser = document.getElementById('admin-filter-username').value.trim().toLowerCase();
             
             allAdminPlayers.forEach(p => {
-                if (p.role === 'admin' || p.username === 'BOOMER' || p.username === 'NIS') return;
+                if (p.role === 'admin' || p.username === 'NIS') return;
                 
                 if (filterRoom && !p.rooms.some(r => r.toLowerCase().includes(filterRoom))) return;
                 if (filterClass && !p.classes.some(c => c.toLowerCase().includes(filterClass))) return;
@@ -3270,9 +3167,6 @@ async function tutSubmitChoice() {
                             loadAdminRooms();
                             loadAdminPlayers();
                             loadAdminClassCodes();
-                        } else if (currentUserRole === 'boomer') {
-                            islandEngine.loadPrivateIsland(currentUsername);
-                            loadTotalCoins();
                         } else {
                             loadTotalCoins();
                             try {
@@ -3322,7 +3216,6 @@ async function tutSubmitChoice() {
             document.body.appendChild(modal);
         }
     </script>
-    <script src="island.js"></script>
 
 <!-- TUTORIAL OVERLAY -->
 <div id="tutorial-overlay" class="hidden" style="position:fixed; inset:0; z-index:60000; background:rgba(0,0,0,0.95); display:flex; flex-direction:column; align-items:center; justify-content:center; overflow-y:auto;">

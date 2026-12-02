@@ -280,20 +280,6 @@ def init_db():
                 description TEXT
             )''')
             
-            db.execute('''CREATE TABLE IF NOT EXISTS island_plots (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT,
-                plot_index INTEGER,
-                item_type TEXT
-            )''')
-            
-            db.execute('''CREATE TABLE IF NOT EXISTS user_inventory (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                username TEXT,
-                item_type TEXT,
-                quantity INTEGER
-            )''')
-            
             db.commit()
         finally:
             db.close()
@@ -1168,7 +1154,7 @@ def signup():
     
     if not username or not password:
         return jsonify({'error': 'Username and password required'}), 400
-    if username and username in [os.environ.get('ADMIN_USERNAME'), os.environ.get('BOOMER_USERNAME')]:
+    if username and username == os.environ.get('ADMIN_USERNAME'):
         return jsonify({'error': 'Username not allowed'}), 400
     if not security_house or not security_birth or not security_phone:
         return jsonify({'error': 'All security questions are required'}), 400
@@ -1313,13 +1299,6 @@ def login():
     password = data.get('password')
     db = get_db()
 
-    boomer_user = os.environ.get('BOOMER_USERNAME')
-    boomer_pass = os.environ.get('BOOMER_PASSWORD')
-    if boomer_user and boomer_pass and username == boomer_user and hmac.compare_digest(str(password or ''), boomer_pass):
-        session.pop('is_admin', None)
-        db.close()
-        return jsonify({'message': 'Logged in', 'user': {'id': -1, 'username': boomer_user, 'role': 'boomer'}})
-
     admin_user = os.environ.get('ADMIN_USERNAME')
     admin_pass = os.environ.get('ADMIN_PASSWORD')
     if admin_user and admin_pass and username == admin_user and hmac.compare_digest(str(password or ''), admin_pass):
@@ -1378,7 +1357,7 @@ def get_players():
         players = []
         for u in users:
             name = u['username']
-            if name in [os.environ.get('ADMIN_USERNAME'), os.environ.get('BOOMER_USERNAME')]: continue
+            if name == os.environ.get('ADMIN_USERNAME'): continue
             p_hist = history_by_user.get(name, {'rooms': set(), 'classes': set()})
             p_bans = bans_by_user.get(name, [])
             
@@ -1519,27 +1498,6 @@ def get_total_coins():
         return jsonify({'error': str(e)}), 500
     finally:
         if db: db.close()
-
-@app.route('/get_island_friends', methods=['GET'])
-def get_island_friends():
-    username = request.args.get('username')
-    if not username:
-        return jsonify({'error': 'username required'}), 400
-    db = None
-    try:
-        db = get_db()
-        # Find all games where this user was player1 or player2
-        rows = db.execute('''SELECT player1, player2 FROM prison_games WHERE player1 = ? OR player2 = ?''', (username, username)).fetchall()
-        friends = set()
-        for r in rows:
-            if r['player1'] != username: friends.add(r['player1'])
-            if r['player2'] != username: friends.add(r['player2'])
-        return jsonify({'friends': list(friends)})
-    except Exception as e:
-        return jsonify({'error': str(e)}), 500
-    finally:
-        if db: db.close()
-
 
 @app.route('/add_coins', methods=['POST'])
 def add_coins():
@@ -2256,118 +2214,6 @@ def check_active_game():
             })
     
     return jsonify({'active': False})
-
-# --- ISLAND EXPANSION API ---
-
-@app.route('/get_island_data', methods=['GET'])
-def get_island_data():
-    username = request.args.get('username')
-    db = None
-    try:
-        db = get_db()
-        plots = db.execute('SELECT plot_index, item_type FROM island_plots WHERE username = ?', (username,)).fetchall()
-        inv = db.execute('SELECT item_type, quantity FROM user_inventory WHERE username = ?', (username,)).fetchall()
-        return jsonify({
-            'plots': [{'index': p['plot_index'], 'item_type': p['item_type']} for p in plots],
-            'inventory': [{'item_type': i['item_type'], 'quantity': i['quantity']} for i in inv]
-        })
-    finally:
-        if db: db.close()
-
-@app.route('/buy_plot', methods=['POST'])
-def buy_plot():
-    data = request.get_json()
-    username = data.get('username')
-    plot_index = data.get('plot_index')
-    db = None
-    try:
-        db = get_db()
-        # Check current owned plots to calculate cost
-        owned_count = db.execute('SELECT COUNT(*) as c FROM island_plots WHERE username = ?', (username,)).fetchone()['c']
-        cost = int(400 * (1.5 ** owned_count))
-        
-        # Check coins
-        user_row = db.execute('SELECT total_coins FROM users WHERE username = ?', (username,)).fetchone()
-        if not user_row or user_row['total_coins'] < cost:
-            return jsonify({'error': 'Not enough coins', 'cost': cost}), 400
-            
-        # Check if already owned
-        existing = db.execute('SELECT * FROM island_plots WHERE username = ? AND plot_index = ?', (username, plot_index)).fetchone()
-        if existing:
-            return jsonify({'error': 'Plot already owned'}), 400
-            
-        # Deduct coins and add plot
-        db.execute('UPDATE users SET total_coins = total_coins - ? WHERE username = ?', (cost, username))
-        db.execute('INSERT INTO island_plots (username, plot_index, item_type) VALUES (?, ?, ?)', (username, plot_index, 'empty'))
-        db.commit()
-        return jsonify({'success': True, 'new_balance': user_row['total_coins'] - cost})
-    finally:
-        if db: db.close()
-
-@app.route('/buy_item', methods=['POST'])
-def buy_item():
-    data = request.get_json()
-    username = data.get('username')
-    item_type = data.get('item_type')
-    cost = data.get('cost', 100) # Simple fixed cost for now
-    
-    db = None
-    try:
-        db = get_db()
-        user_row = db.execute('SELECT total_coins FROM users WHERE username = ?', (username,)).fetchone()
-        if not user_row or user_row['total_coins'] < cost:
-            return jsonify({'error': 'Not enough coins'}), 400
-            
-        db.execute('UPDATE users SET total_coins = total_coins - ? WHERE username = ?', (cost, username))
-        
-        # add to inv
-        inv_row = db.execute('SELECT * FROM user_inventory WHERE username = ? AND item_type = ?', (username, item_type)).fetchone()
-        if inv_row:
-            db.execute('UPDATE user_inventory SET quantity = quantity + 1 WHERE id = ?', (inv_row['id'],))
-        else:
-            db.execute('INSERT INTO user_inventory (username, item_type, quantity) VALUES (?, ?, 1)', (username, item_type))
-        db.commit()
-        return jsonify({'success': True, 'new_balance': user_row['total_coins'] - cost})
-    finally:
-        if db: db.close()
-
-@app.route('/place_item', methods=['POST'])
-def place_item():
-    data = request.get_json()
-    username = data.get('username')
-    plot_index = data.get('plot_index')
-    item_type = data.get('item_type')
-    
-    db = None
-    try:
-        db = get_db()
-        inv_row = db.execute('SELECT * FROM user_inventory WHERE username = ? AND item_type = ? AND quantity > 0', (username, item_type)).fetchone()
-        if not inv_row:
-            return jsonify({'error': 'Item not in inventory'}), 400
-            
-        plot_row = db.execute('SELECT * FROM island_plots WHERE username = ? AND plot_index = ?', (username, plot_index)).fetchone()
-        if not plot_row:
-            return jsonify({'error': 'Plot not owned'}), 400
-            
-        db.execute('UPDATE user_inventory SET quantity = quantity - 1 WHERE id = ?', (inv_row['id'],))
-        db.execute('UPDATE island_plots SET item_type = ? WHERE id = ?', (item_type, plot_row['id']))
-        db.commit()
-        return jsonify({'success': True})
-    finally:
-        if db: db.close()
-
-@app.route('/visit_friend_island', methods=['GET'])
-def visit_friend_island():
-    friend_username = request.args.get('username')
-    db = None
-    try:
-        db = get_db()
-        plots = db.execute('SELECT plot_index, item_type FROM island_plots WHERE username = ?', (friend_username,)).fetchall()
-        return jsonify({
-            'plots': [{'index': p['plot_index'], 'item_type': p['item_type']} for p in plots]
-        })
-    finally:
-        if db: db.close()
 
 def check_dd_split(game, game_id, room, room_pw, result):
     """Check if DD-split should be triggered after a round."""
