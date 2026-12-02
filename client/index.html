@@ -679,10 +679,10 @@
                             <div class="bot-line"><label style="display:flex; align-items:center; gap:8px; color:white;"><input type="checkbox" class="bot-check" value="MirrorBot" checked> Mirror Bot</label></div>
                         </div>
 
-                        <label style="color:#f1c40f; font-size:14px; display:block; margin-top:10px; text-align:left;">Disconnect Timeout & Bot Wait Time (s)</label>
+                        <label style="color:#f1c40f; font-size:14px; display:block; margin-top:10px; text-align:left;">Disconnect Timeout & Matchmaking Wait Time (s)</label>
                         <div style="display:flex; gap:10px; margin-top:5px;">
                             <input type="number" id="admin-disconnect-timeout" placeholder="Disconnect Timeout" value="60" style="width:100%; font-size:14px; padding:8px;" title="Disconnect Timeout (s)">
-                            <input type="number" id="admin-bot-wait" placeholder="Bot Wait Time" value="30" style="width:100%; font-size:14px; padding:8px;" title="Bot Wait Time (s)">
+                            <input type="number" id="admin-bot-wait" placeholder="Matchmaking Wait Time (s)" value="30" style="width:100%; font-size:14px; padding:8px;" title="Matchmaking Wait Time (s)">
                         </div>
 
                         <h3 style="color:#9b59b6; margin-top:20px; border-bottom:1px solid #444; padding-bottom:5px;">Advanced Mechanics</h3>
@@ -1126,16 +1126,16 @@
         socket.on('queue_status', function(data) {
             if (data && data.bot_wait_time !== undefined) {
                 currentBotWaitTime = Number(data.bot_wait_time);
+            }
+            if (data && data.status === 'not_in_queue') {
+                // Dropped from the pool (e.g. after a refresh) while still queueing -> rejoin
                 const lobby = document.getElementById('room-lobby');
-                if (lobby && !lobby.classList.contains('hidden')) {
-                    if (typeof botMatchTimeout !== 'undefined' && botMatchTimeout) {
-                        clearTimeout(botMatchTimeout);
-                    }
+                const startBtn = document.getElementById('start-game-btn');
+                const isQueueing = lobby && !lobby.classList.contains('hidden') && startBtn && startBtn.style.display === 'none';
+                if (isQueueing) {
                     const pw = (document.getElementById('prison-password') ? document.getElementById('prison-password').value : '') || currentRoomPassword;
                     if (pw) {
-                        botMatchTimeout = setTimeout(() => {
-                            socket.emit('trigger_bot', { username: currentUsername, password: pw });
-                        }, currentBotWaitTime * 1000);
+                        socket.emit('join_queue', { username: currentUsername, password: pw, class_code: currentClassCode });
                     }
                 }
             }
@@ -1963,10 +1963,10 @@
 
                 <h3 style="color:#9b59b6; margin-top:20px; border-bottom:1px solid #444; padding-bottom:5px;">Bot Configurations</h3>
                 
-                <label style="color:#f1c40f; font-size:14px; display:block; margin-top:10px; text-align:left;">Disconnect Timeout & Bot Wait Time (s)</label>
+                <label style="color:#f1c40f; font-size:14px; display:block; margin-top:10px; text-align:left;">Disconnect Timeout & Matchmaking Wait Time (s)</label>
                 <div style="display:flex; gap:10px; margin-top:5px;">
                     <input type="number" id="edit-disconnect-timeout" placeholder="Disconnect Timeout" value="${room.disconnect_timeout || 60}" style="width:100%; font-size:14px; padding:8px;" title="Disconnect Timeout (s)">
-                    <input type="number" id="edit-bot-wait" placeholder="Bot Wait Time" value="${room.bot_wait_time || 10}" style="width:100%; font-size:14px; padding:8px;" title="Bot Wait Time (s)">
+                    <input type="number" id="edit-bot-wait" placeholder="Matchmaking Wait Time (s)" value="${room.bot_wait_time || 10}" style="width:100%; font-size:14px; padding:8px;" title="Matchmaking Wait Time (s)">
                 </div>
 
                 <label style="color:#f1c40f; font-size:14px; display:block; margin-top:10px; text-align:left;">Allowed Bots</label>
@@ -2337,11 +2337,6 @@
                     Looking for partner...
                 </div>
             `;
-            
-            if (botMatchTimeout) clearTimeout(botMatchTimeout);
-            botMatchTimeout = setTimeout(() => {
-                socket.emit('trigger_bot', { username: currentUsername, password: pw });
-            }, (currentBotWaitTime || 10) * 1000);
         }
 
         function startGameFromData(d) {

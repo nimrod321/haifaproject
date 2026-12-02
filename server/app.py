@@ -311,6 +311,7 @@ migrate_anon_ids()
 
 user_sockets = {}  # username -> socket session id (sid)
 rooms = {}  # password -> {'waiting': [], 'active': {}, 'settings': {'num_sessions': 10}}
+MATCH_POOL_SIZE = 6  # players per matchmaking batch before the pool fires instantly
 
 def emit_to_user(username, event, data):
     """Safely emit an event to a user via their personal room."""
@@ -781,24 +782,6 @@ def terminate_game():
     if found:
         return jsonify({'message': 'Game terminated'})
     return jsonify({'error': 'Game not found'}), 404
-
-@app.route('/leave_game', methods=['POST'])
-def leave_game():
-    with game_lock:
-        data = request.get_json()
-        username = data.get('username')
-        password = data.get('password')
-        game_id = find_active_game_for_user(username)
-        if game_id and password in rooms:
-            room = rooms[password]
-            game = room['active'].get(game_id)
-            if game:
-                try:
-                    trigger_bot(game_id, room, password, username)
-                    return jsonify({'message': 'Left game and replaced with bot'})
-                except Exception as e:
-                    return jsonify({'error': str(e)}), 500
-        return jsonify({'message': 'No active game found'})
 
 @app.route('/get_identity_map_csv', methods=['GET'])
 def get_identity_map_csv():
@@ -1534,151 +1517,6 @@ def enter_room():
         'leaderboard_type': room['settings'].get('leaderboard_type', 'last_game')
     })
 
-@app.route('/join_queue', methods=['POST'])
-def join_queue():
-  with game_lock:
-    data = request.get_json()
-    username = data.get('username')
-    password = data.get('password')
-    class_code = data.get('class_code', '')
-    if not password or not ensure_room_loaded(password):
-        return jsonify({'error': 'Invalid or missing password'}), 404
-    
-    room = rooms[password]
-    waiting = room['waiting']
-    room_type = room['settings'].get('room_type', 'MIXED')
-    max_games = room['settings'].get('max_games', 1)
-    
-    db = None
-    try:
-        db = get_db()
-        bans = db.execute('SELECT ban_type, target FROM user_bans WHERE username = ?', (username,)).fetchall()
-        for b in bans:
-            if b['ban_type'] == 'GLOBAL': return jsonify({'error': 'You are banned from the platform.'}), 403
-            if b['ban_type'] == 'ROOM' and b['target'] == password: return jsonify({'error': 'You are banned from this room.'}), 403
-            if b['ban_type'] == 'CLASS' and b['target'] == class_code: return jsonify({'error': 'You are banned from this class code.'}), 403
-    except: pass
-    finally:
-        if db: db.close()
-
-    if room['settings'].get('is_locked'):
-        return jsonify({'error': 'This room is currently locked. No new games can be started.'}), 403
-
-    # Check if already in an active game first (so reconnecting is allowed)
-    for gid, game in room['active'].items():
-        if username in game['players'] and game['session'] < room['settings']['num_sessions']:
-            return jsonify({'status': 'matched', 'gameData': build_game_data(game, gid, room, username)})
-
-    # Enforce max games limit
-    db = None
-    try:
-        db = get_db()
-        # Count distinct games completed or started for this user in this room
-        # Exclude active games? Well, if they aren't active (checked above), any game_id here means a separate finished/started game.
-        count_row = db.execute('''
-            SELECT COUNT(DISTINCT game_id) as games_played
-            FROM prison_games 
-            WHERE room_password = ? AND (player1 = ? OR player2 = ?)
-        ''', (password, username, username)).fetchone()
-        
-        if count_row and count_row['games_played'] >= max_games:
-            return jsonify({'error': 'Maximum amount of games played has been reached! come back next time!'}), 403
-    except Exception as e:
-        print("DB error in join_queue:", e)
-    finally:
-        if db: db.close()
-
-    # Check if already in queue
-    for p in waiting:
-        if p['username'] == username:
-            return jsonify({'status': 'waiting'})
-    
-    
-    # Find a match based on room type
-    match = None
-    match_idx = -1
-    for i, p in enumerate(waiting):
-        if room_type == 'MIXED':
-            match = p
-            match_idx = i
-            break
-        elif room_type == 'ADJACENT':
-            if p.get('class_code', '') == class_code:
-                match = p
-                match_idx = i
-                break
-        elif room_type == 'MERGE':
-            if p.get('class_code', '') != class_code:
-                match = p
-                match_idx = i
-                break
-    
-    if match is not None:
-        waiting.pop(match_idx)
-        p1_username = match['username']
-        p1_class_code = match.get('class_code', '')
-        print(f"[Queue] Matching human {p1_username} (class:{p1_class_code}) with human {username} (class:{class_code}) in {room_type} room")
-        game_id, game_data_p1, game_data_p2 = start_game_human_vs_human(room, p1_username, username, password)
-        # Store class codes in game state
-        room['active'][game_id]['class_codes'] = {p1_username: p1_class_code, username: class_code}
-        room['active'][game_id]['pending_start'] = {p1_username: game_data_p1}
-        socketio.emit('admin_update', {'type': 'room_state_change'}, room='admin_room')
-        return jsonify({'status': 'matched', 'gameData': game_data_p2})
-    else:
-        waiting.append({'username': username, 'class_code': class_code})
-        socketio.emit('admin_update', {'type': 'room_state_change'}, room='admin_room')
-        return jsonify({'status': 'waiting', 'bot_wait_time': room['settings'].get('bot_wait_time', 30)})
-
-@app.route('/check_queue', methods=['POST'])
-def check_queue():
-  with game_lock:
-    data = request.get_json()
-    username = data.get('username')
-    password = data.get('password')
-    if not password or not ensure_room_loaded(password):
-        return jsonify({'status': 'waiting'})
-    
-    room = rooms[password]
-    
-    # Check if matched into a game
-    for gid, game in room['active'].items():
-        if username in game['players'] and game['session'] < room['settings']['num_sessions']:
-            # Check if there's pending start data
-            pending = game.get('pending_start', {})
-            if username in pending:
-                data = pending.pop(username)
-                return jsonify({'status': 'matched', 'gameData': data})
-            else:
-                return jsonify({'status': 'matched', 'gameData': build_game_data(game, gid, room, username)})
-    
-    return jsonify({'status': 'waiting', 'bot_wait_time': room['settings'].get('bot_wait_time', 30)})
-
-@app.route('/trigger_bot', methods=['POST'])
-def trigger_bot():
-  with game_lock:
-    data = request.get_json()
-    username = data.get('username')
-    password = data.get('password')
-    if not password or not ensure_room_loaded(password):
-        return jsonify({'error': 'Room not found'}), 404
-    
-    room = rooms[password]
-    for p in list(room['waiting']):
-        if p['username'] == username:
-            room['waiting'].remove(p)
-            print(f"[Queue] 10s passed. Matching {username} with bot.")
-            game_id, game_data = start_game_human_vs_bot(room, username, password)
-            room['active'][game_id]['class_codes'] = {username: p.get('class_code', '')}
-            socketio.emit('admin_update', {'type': 'room_state_change'}, room='admin_room')
-            return jsonify({'status': 'matched', 'gameData': game_data})
-    
-    # Maybe already matched
-    for gid, game in room['active'].items():
-        if username in game['players']:
-            return jsonify({'status': 'matched', 'gameData': build_game_data(game, gid, room, username)})
-    
-    return jsonify({'status': 'waiting'})
-
 def build_game_data(game, game_id, room, username):
     """Build game start data for a specific player."""
     sessions_list = room.get('sessions') or prison_sessions
@@ -1751,6 +1589,66 @@ def start_game_human_vs_bot(room, username, pw):
         'matrix': p1_matrix, 'role': 'p1', 'opponent': 'Player 2'
     }
     return game_id, game_data
+
+def pool_key(room_type, class_code):
+    """Pool grouping: ADJACENT rooms batch per class, MIXED/MERGE share one pool."""
+    return class_code if room_type == 'ADJACENT' else ''
+
+def fire_pool(room, password, key):
+    """Atomically drain one waiting pool and pair it off. Called with game_lock held."""
+    room_type = room['settings'].get('room_type', 'MIXED')
+    pool = [p for p in room['waiting'] if pool_key(room_type, p.get('class_code', '')) == key]
+    if not pool:
+        return
+    room['waiting'] = [p for p in room['waiting'] if pool_key(room_type, p.get('class_code', '')) != key]
+    # Bump generation / cancel timer first so new joiners land in a fresh pool
+    timers = room.setdefault('pool_timers', {})
+    gen, timer = timers.get(key, (0, None))
+    if timer:
+        timer.cancel()
+    timers[key] = (gen + 1, None)
+    # Drop players who are no longer connected
+    pool = [p for p in pool if p['username'] in user_sockets]
+    if not pool:
+        return
+
+    pairs = []
+    singles = []
+    if room_type == 'MERGE':
+        # Maximize cross-class pairs: repeatedly pair a random member of the
+        # largest class group with a random member of the second-largest.
+        random.shuffle(pool)
+        groups = {}
+        for p in pool:
+            groups.setdefault(p.get('class_code', ''), []).append(p)
+        while True:
+            nonempty = [g for g in groups.values() if g]
+            if len(nonempty) < 2:
+                break
+            biggest = max(len(g) for g in nonempty)
+            g1 = random.choice([g for g in nonempty if len(g) == biggest])
+            rest = [g for g in nonempty if g is not g1]
+            second = max(len(g) for g in rest)
+            g2 = random.choice([g for g in rest if len(g) == second])
+            pairs.append((g1.pop(), g2.pop()))
+        for g in groups.values():
+            singles.extend(g)
+    else:
+        random.shuffle(pool)
+        while len(pool) >= 2:
+            pairs.append((pool.pop(), pool.pop()))
+        singles = pool
+
+    for a, b in pairs:
+        game_id, gd_a, gd_b = start_game_human_vs_human(room, a['username'], b['username'], password)
+        room['active'][game_id]['class_codes'] = {a['username']: a.get('class_code', ''), b['username']: b.get('class_code', '')}
+        emit_to_user(a['username'], 'queue_matched', gd_a)
+        emit_to_user(b['username'], 'queue_matched', gd_b)
+    for p in singles:
+        game_id, game_data = start_game_human_vs_bot(room, p['username'], password)
+        room['active'][game_id]['class_codes'] = {p['username']: p.get('class_code', '')}
+        emit_to_user(p['username'], 'queue_matched', game_data)
+    socketio.emit('admin_update', {'type': 'room_state_change'}, room='admin_room')
 
 @app.route('/submit_choice', methods=['POST'])
 def submit_choice():
@@ -2983,81 +2881,37 @@ def handle_join_queue(data):
             if p['username'] == username:
                 emit('queue_status', {'status': 'waiting', 'bot_wait_time': room['settings'].get('bot_wait_time', 10)})
                 return
-        
-        # Find match
-        match = None
-        match_idx = -1
-        for i, p in enumerate(waiting):
-            if room_type == 'MIXED':
-                match = p; match_idx = i; break
-            elif room_type == 'ADJACENT':
-                if p.get('class_code', '') == class_code:
-                    match = p; match_idx = i; break
-            elif room_type == 'MERGE':
-                if p.get('class_code', '') != class_code:
-                    match = p; match_idx = i; break
-        
-        if match is not None:
-            waiting.pop(match_idx)
-            p1_username = match['username']
-            p1_class_code = match.get('class_code', '')
-            game_id, game_data_p1, game_data_p2 = start_game_human_vs_human(room, p1_username, username, password)
-            room['active'][game_id]['class_codes'] = {p1_username: p1_class_code, username: class_code}
-            
-            socketio.emit('admin_update', {'type': 'room_state_change'}, room='admin_room')
-            # Push to both players via WebSocket
-            emit_to_user(p1_username, 'queue_matched', game_data_p1)
-            emit_to_user(username, 'queue_matched', game_data_p2)
-        else:
-            waiting.append({'username': username, 'class_code': class_code})
-            socketio.emit('admin_update', {'type': 'room_state_change'}, room='admin_room')
-            wait_time = int(room['settings'].get('bot_wait_time', 10))
-            emit('queue_status', {'status': 'waiting', 'bot_wait_time': wait_time})
 
-            def auto_trigger_bot_server(pw, u):
+        # Join the matchmaking pool: it fires when full, or when its timer expires
+        waiting.append({'username': username, 'class_code': class_code})
+        socketio.emit('admin_update', {'type': 'room_state_change'}, room='admin_room')
+        wait_time = int(room['settings'].get('bot_wait_time', 10))
+        emit('queue_status', {'status': 'waiting', 'bot_wait_time': wait_time})
+
+        key = pool_key(room_type, class_code)
+        pool = [p for p in waiting if pool_key(room_type, p.get('class_code', '')) == key]
+        if len(pool) >= MATCH_POOL_SIZE:
+            fire_pool(room, password, key)
+        else:
+            # Reset the pool timer; only the latest generation may fire
+            timers = room.setdefault('pool_timers', {})
+            gen, old_timer = timers.get(key, (0, None))
+            if old_timer:
+                old_timer.cancel()
+            gen += 1
+
+            def pool_timeout(pw, k, g):
                 with game_lock:
                     if pw not in rooms:
                         return
                     r = rooms[pw]
-                    for p in list(r.get('waiting', [])):
-                        if p['username'] == u:
-                            r['waiting'].remove(p)
-                            gid, gdata = start_game_human_vs_bot(r, u, pw)
-                            r['active'][gid]['class_codes'] = {u: p.get('class_code', '')}
-                            socketio.emit('admin_update', {'type': 'room_state_change'}, room='admin_room')
-                            emit_to_user(u, 'queue_matched', gdata)
-                            break
+                    if r.get('pool_timers', {}).get(k, (0, None))[0] == g:
+                        fire_pool(r, pw, k)
 
-            t = threading.Timer(wait_time, auto_trigger_bot_server, args=[password, username])
+            t = threading.Timer(wait_time, pool_timeout, args=[password, key, gen])
             t.daemon = True
+            timers[key] = (gen, t)
             t.start()
-
-@socketio.on('trigger_bot')
-def handle_trigger_bot(data):
-    username = data.get('username')
-    password = data.get('password')
-    if not password or not ensure_room_loaded(password):
-        emit('queue_error', {'error': 'Room not found'})
-        return
-    
-    with game_lock:
-        room = rooms[password]
-        for p in list(room['waiting']):
-            if p['username'] == username:
-                room['waiting'].remove(p)
-                game_id, game_data = start_game_human_vs_bot(room, username, password)
-                room['active'][game_id]['class_codes'] = {username: p.get('class_code', '')}
-                socketio.emit('admin_update', {'type': 'room_state_change'}, room='admin_room')
-                emit('queue_matched', game_data)
-                return
-        
-        # Maybe already matched
-        for gid, game in room['active'].items():
-            if username in game['players']:
-                emit('queue_matched', build_game_data(game, gid, room, username))
-                return
-        
-        emit('queue_status', {'status': 'waiting'})
 
 @socketio.on('submit_choice')
 def handle_submit_choice(data):
