@@ -7,6 +7,7 @@ import json
 import random
 import string
 import threading
+import traceback
 import hashlib
 import hmac
 import functools
@@ -391,7 +392,8 @@ def handle_admin_join(data):
     data = data or {}
     if not check_admin_token(data.get('token')):
         return
-    admin_sids.add(request.sid)
+    with game_lock:
+        admin_sids.add(request.sid)
     join_room('admin_room')
 
 # Default PrisonerDilemma sessions. Replace with Excel data import if needed.
@@ -522,34 +524,35 @@ def get_rooms():
             description = r['description']
             
             # Keep active match data for admin viewing if the global mem exists
-            active_games_list = []
-            if password in rooms:
-                act = rooms[password].get('active', {})
-                now_t = time.time()
-                for gid in list(act.keys()):
-                    g = act[gid]
-                    if g.get('done') or g.get('session', 0) >= r['num_sessions']:
-                        if (now_t - g.get('done_time', now_t)) > 15:
-                            act.pop(gid, None)
-                for game_id, game in act.items():
-                    if not game.get('done') and game.get('session', 0) < r['num_sessions']:
-                        active_games_list.append({
-                            'game_id': game_id,
-                            'players': game['players'],
-                            'session': game.get('session', 0)
-                        })
-                    
-            # Fetch queued players
-            queued_list = []
-            if password in rooms and 'waiting' in rooms[password]:
-                for w in rooms[password]['waiting']:
-                    if isinstance(w, dict):
-                        q_name = w.get('username', '')
-                        if w.get('class_code'):
-                            q_name += f" ({w.get('class_code')})"
-                        queued_list.append(q_name)
-                    else:
-                        queued_list.append(str(w))
+            with game_lock:
+                active_games_list = []
+                if password in rooms:
+                    act = rooms[password].get('active', {})
+                    now_t = time.time()
+                    for gid in list(act.keys()):
+                        g = act[gid]
+                        if g.get('done') or g.get('session', 0) >= r['num_sessions']:
+                            if (now_t - g.get('done_time', now_t)) > 15:
+                                act.pop(gid, None)
+                    for game_id, game in act.items():
+                        if not game.get('done') and game.get('session', 0) < r['num_sessions']:
+                            active_games_list.append({
+                                'game_id': game_id,
+                                'players': game['players'],
+                                'session': game.get('session', 0)
+                            })
+
+                # Fetch queued players
+                queued_list = []
+                if password in rooms and 'waiting' in rooms[password]:
+                    for w in rooms[password]['waiting']:
+                        if isinstance(w, dict):
+                            q_name = w.get('username', '')
+                            if w.get('class_code'):
+                                q_name += f" ({w.get('class_code')})"
+                            queued_list.append(q_name)
+                        else:
+                            queued_list.append(str(w))
 
             # Fetch player play counts
             play_counts = {}
@@ -801,8 +804,9 @@ def delete_room():
         if db: db.close()
         
     # Free memory queue tracking
-    if password in rooms:
-        del rooms[password]
+    with game_lock:
+        if password in rooms:
+            del rooms[password]
         
     return jsonify({'message': 'Room deleted'})
 
@@ -814,11 +818,12 @@ def terminate_game():
     delete_logs = data.get('delete_logs', False)
     
     found = False
-    for room in rooms.values():
-        if game_id in room['active']:
-            del room['active'][game_id]
-            found = True
-            break
+    with game_lock:
+        for room in rooms.values():
+            if game_id in room['active']:
+                del room['active'][game_id]
+                found = True
+                break
             
     if delete_logs:
         db = None
@@ -1084,8 +1089,9 @@ def update_room_file():
         db.execute('UPDATE prison_rooms SET custom_sessions = ? WHERE password = ?', (sess_str, password))
         db.commit()
         
-        if password in rooms:
-            rooms[password]['sessions'] = json.loads(sess_str)
+        with game_lock:
+            if password in rooms:
+                rooms[password]['sessions'] = json.loads(sess_str)
             # Do NOT aggressively overwrite num_sessions here anymore.
             # Allow the user's explicit num_sessions setting to persist.
             
@@ -1112,8 +1118,9 @@ def toggle_room_lock():
         new_locked = 0 if cur_locked else 1
         db.execute('UPDATE prison_rooms SET is_locked = ? WHERE password = ?', (new_locked, password))
         db.commit()
-        if password in rooms:
-            rooms[password]['settings']['is_locked'] = bool(new_locked)
+        with game_lock:
+            if password in rooms:
+                rooms[password]['settings']['is_locked'] = bool(new_locked)
         socketio.emit('admin_update', {'type': 'room_state_change'}, room='admin_room')
         return jsonify({'message': f"Room {'locked' if new_locked else 'unlocked'} successfully", 'is_locked': bool(new_locked)})
     except Exception as e:
@@ -1135,8 +1142,9 @@ def update_room_max_games():
         db = get_db()
         db.execute('UPDATE prison_rooms SET max_games = ? WHERE password = ?', (max_games, password))
         db.commit()
-        if password in rooms:
-            rooms[password]['settings']['max_games'] = max_games
+        with game_lock:
+            if password in rooms:
+                rooms[password]['settings']['max_games'] = max_games
         return jsonify({'message': 'Max games updated successfully!'})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -1354,14 +1362,32 @@ def get_players():
                     if g['room_password']: history_by_user[p]['rooms'].add(g['room_password'])
                     if cp: history_by_user[p]['classes'].add(cp)
         
+        with game_lock:
+            online_now = set(user_sockets)
+            active_map = {}  # username -> (game_id, room_pw, session+1, num_sessions)
+            queue_map = {}   # username -> room_pw (first match wins)
+            for pw, rm in rooms.items():
+                num_sessions = rm['settings']['num_sessions']
+                for gid, g in rm['active'].items():
+                    if g.get('done') or g['session'] >= num_sessions:
+                        continue
+                    for p in g['players']:
+                        if p not in active_map:
+                            active_map[p] = (gid, pw, g.get('session', 0) + 1,
+                                             rm['settings'].get('num_sessions', 10))
+                for w in rm.get('waiting', []):
+                    w_name = w.get('username') if isinstance(w, dict) else w
+                    if w_name and w_name not in queue_map:
+                        queue_map[w_name] = pw
+
         players = []
         for u in users:
             name = u['username']
             if name == os.environ.get('ADMIN_USERNAME'): continue
             p_hist = history_by_user.get(name, {'rooms': set(), 'classes': set()})
             p_bans = bans_by_user.get(name, [])
-            
-            is_online = bool(name in user_sockets)
+
+            is_online = name in online_now
             is_in_game = False
             active_room = ''
             active_game_id = ''
@@ -1369,25 +1395,13 @@ def get_players():
             total_rounds = 0
             in_queue = False
             queue_room = ''
-            
-            game_info = find_active_game_for_user(name)
-            if game_info:
-                g_obj, g_id, r_obj, r_pw = game_info
+
+            if name in active_map:
+                active_game_id, active_room, active_round, total_rounds = active_map[name]
                 is_in_game = True
-                active_room = r_pw
-                active_game_id = g_id
-                active_round = g_obj.get('session', 0) + 1
-                total_rounds = r_obj['settings'].get('num_sessions', 10)
-            else:
-                for pw, rm in rooms.items():
-                    for w in rm.get('waiting', []):
-                        w_name = w.get('username') if isinstance(w, dict) else w
-                        if w_name == name:
-                            in_queue = True
-                            queue_room = pw
-                            break
-                    if in_queue:
-                        break
+            elif name in queue_map:
+                in_queue = True
+                queue_room = queue_map[name]
 
             players.append({
                 'username': name,
@@ -1521,38 +1535,39 @@ def add_coins():
 
 
 def ensure_room_loaded(password):
-    if password in rooms:
-        return True
-    db = None
-    try:
-        db = get_db()
-        row = db.execute('SELECT * FROM prison_rooms WHERE password = ?', (password,)).fetchone()
-        if row:
-            # setdefault: concurrent first joins must not overwrite a room another request already loaded
-            rooms.setdefault(password, {
-                'waiting': [],
-                'active': {},
-                'sessions': json.loads(row['custom_sessions']) if row['custom_sessions'] else None,
-                'settings': {
-                    'num_sessions': row['num_sessions'], 
-                    'allowed_bots': json.loads(row['allowed_bots']), 
-                    'room_type': row['room_type'] if 'room_type' in row.keys() else 'MIXED', 
-                    'max_games': row['max_games'] if 'max_games' in row.keys() else 1,
-                    'disconnect_timeout': row['disconnect_timeout'] if 'disconnect_timeout' in row.keys() else 60,
-                    'bot_wait_time': row['bot_wait_time'] if 'bot_wait_time' in row.keys() else 30,
-                    'is_locked': bool(row['is_locked']) if 'is_locked' in row.keys() and row['is_locked'] else False,
-                    'dd_split_config': json.loads(row['dd_split_config']) if row['dd_split_config'] else None,
-                    'block_config': json.loads(row['block_config']) if row['block_config'] else None,
-                    'leaderboard_type': row['leaderboard_type'] if 'leaderboard_type' in row.keys() and row['leaderboard_type'] else 'last_game',
-                },
-                'last_join_time': 0
-            })
+    with game_lock:
+        if password in rooms:
             return True
-    except Exception as e:
-        print("DB Load Error:", e)
-    finally:
-        if db: db.close()
-    return False
+        db = None
+        try:
+            db = get_db()
+            row = db.execute('SELECT * FROM prison_rooms WHERE password = ?', (password,)).fetchone()
+            if row:
+                # setdefault: concurrent first joins must not overwrite a room another request already loaded
+                rooms.setdefault(password, {
+                    'waiting': [],
+                    'active': {},
+                    'sessions': json.loads(row['custom_sessions']) if row['custom_sessions'] else None,
+                    'settings': {
+                        'num_sessions': row['num_sessions'],
+                        'allowed_bots': json.loads(row['allowed_bots']),
+                        'room_type': row['room_type'] if 'room_type' in row.keys() else 'MIXED',
+                        'max_games': row['max_games'] if 'max_games' in row.keys() else 1,
+                        'disconnect_timeout': row['disconnect_timeout'] if 'disconnect_timeout' in row.keys() else 60,
+                        'bot_wait_time': row['bot_wait_time'] if 'bot_wait_time' in row.keys() else 30,
+                        'is_locked': bool(row['is_locked']) if 'is_locked' in row.keys() and row['is_locked'] else False,
+                        'dd_split_config': json.loads(row['dd_split_config']) if row['dd_split_config'] else None,
+                        'block_config': json.loads(row['block_config']) if row['block_config'] else None,
+                        'leaderboard_type': row['leaderboard_type'] if 'leaderboard_type' in row.keys() and row['leaderboard_type'] else 'last_game',
+                    },
+                    'last_join_time': 0
+                })
+                return True
+        except Exception as e:
+            print("DB Load Error:", e)
+        finally:
+            if db: db.close()
+        return False
 
 @app.route('/enter_room', methods=['POST'])
 def enter_room():
@@ -1560,14 +1575,15 @@ def enter_room():
     password = data.get('password')
     if not password or not ensure_room_loaded(password):
         return jsonify({'error': 'Invalid room password'}), 404
-    room = rooms[password]
-    return jsonify({
-        'message': 'Room found',
-        'room_password': password,
-        'is_locked': bool(room['settings'].get('is_locked', False)),
-        'bot_wait_time': room['settings'].get('bot_wait_time', 10),
-        'leaderboard_type': room['settings'].get('leaderboard_type', 'last_game')
-    })
+    with game_lock:
+        room = rooms[password]
+        return jsonify({
+            'message': 'Room found',
+            'room_password': password,
+            'is_locked': bool(room['settings'].get('is_locked', False)),
+            'bot_wait_time': room['settings'].get('bot_wait_time', 10),
+            'leaderboard_type': room['settings'].get('leaderboard_type', 'last_game')
+        })
 
 def build_game_data(game, game_id, room, username):
     """Build game start data for a specific player."""
@@ -2022,27 +2038,36 @@ def ping():
         
     return jsonify({'status': 'ok'})
 
+def _presence_tick(now):
+    """One pass of the presence monitor; called with no lock held."""
+    with game_lock:
+        for pw, room in list(rooms.items()):
+            for gid, game in list(room['active'].items()):
+                if game['session'] >= room['settings']['num_sessions']:
+                    continue
+
+                for username in game['players']:
+                    if username.startswith('Bot_'):
+                        continue
+
+                    last_ping = player_last_ping.get(username, 0)
+                    if last_ping > 0 and (now - last_ping > 20):
+                        if username not in disconnected_players:
+                            print(f"[Presence] Timeout detected for {username} (>20s)")
+                            disc_timeout = room['settings'].get('disconnect_timeout', 60)
+                            start_disconnect_timers(username, game, gid, room, pw, disc_timeout)
+
+def _safe_presence_tick():
+    try:
+        _presence_tick(time.time())
+    except Exception:
+        traceback.print_exc()
+
 def check_presence_timeouts():
     """Background thread to monitor HTTP pings."""
     while True:
         time.sleep(10)
-        now = time.time()
-        with game_lock:
-            for pw, room in rooms.items():
-                for gid, game in room['active'].items():
-                    if game['session'] >= room['settings']['num_sessions']:
-                        continue
-                    
-                    for username in game['players']:
-                        if username.startswith('Bot_'):
-                            continue
-                        
-                        last_ping = player_last_ping.get(username, 0)
-                        if last_ping > 0 and (now - last_ping > 20):
-                            if username not in disconnected_players:
-                                print(f"[Presence] Timeout detected for {username} (>20s)")
-                                disc_timeout = room['settings'].get('disconnect_timeout', 60)
-                                start_disconnect_timers(username, game, gid, room, pw, disc_timeout)
+        _safe_presence_tick()
 
 # Start background presence monitor
 threading.Thread(target=check_presence_timeouts, daemon=True).start()
@@ -2159,47 +2184,48 @@ def start_disconnect_timers(username, game, game_id, room, room_pw, timeout=60):
 
 def handle_reconnection(username):
     """Handle player reconnection."""
-    if username not in disconnected_players:
-        return
-    
-    info = disconnected_players.pop(username)
-    info['timer_1min'].cancel()
-    info['timer_5min'].cancel()
-    
-    elapsed = time.time() - info['disconnect_time']
-    print(f"[Disconnect] {username} reconnected after {elapsed:.1f}s")
-    
-    game_info = find_active_game_for_user(username)
-    if game_info:
-        g, gid, r, pw = game_info
-        opp = g['players'][0] if g['players'][1] == username else g['players'][1]
-        if opp in user_sockets:
-            socketio.emit('opponent_reconnected', {}, room=user_sockets[opp])
+    with game_lock:
+        if username not in disconnected_players:
+            return
 
-    if elapsed < 60:
-        # Within 1 minute: player's game is still intact, they can resume
-        print(f"[Disconnect] {username} resuming original game")
-    elif elapsed < 300:
-        # Between 1-5 minutes: original game has bot replacement
-        # Create a new bot game for the returning player to finish their session
-        game_id_str = info['game_id']
-        room_pw = info['room_pw']
-        if room_pw in rooms:
-            room = rooms[room_pw]
-            print(f"[Disconnect] {username} gets a bot to finish remaining rounds")
-            bot_types = room['settings'].get('allowed_bots', ['Random'])
-            if not bot_types: bot_types = ['Random']
-            bot_type = random.choice(bot_types)
-            sessions_list = room.get('sessions') or prison_sessions
-            session_start = info['session_at_disconnect']
-            if session_start >= len(sessions_list):
-                session_start = len(sessions_list) - 1
-            bot_obj = create_bot(bot_type, False, sessions_list[session_start], room.get('settings', {}))
-            
-            new_game_id = setup_game_state(room, username, f'Bot_{bot_type}', room_pw, True, bot_obj)
-            new_game = room['active'][new_game_id]
-            new_game['session'] = session_start
-            new_game['total'][username] = info['total_at_disconnect'].get(username, 0)
+        info = disconnected_players.pop(username)
+        info['timer_1min'].cancel()
+        info['timer_5min'].cancel()
+
+        elapsed = time.time() - info['disconnect_time']
+        print(f"[Disconnect] {username} reconnected after {elapsed:.1f}s")
+
+        game_info = find_active_game_for_user(username)
+        if game_info:
+            g, gid, r, pw = game_info
+            opp = g['players'][0] if g['players'][1] == username else g['players'][1]
+            if opp in user_sockets:
+                socketio.emit('opponent_reconnected', {}, room=user_sockets[opp])
+
+        if elapsed < 60:
+            # Within 1 minute: player's game is still intact, they can resume
+            print(f"[Disconnect] {username} resuming original game")
+        elif elapsed < 300:
+            # Between 1-5 minutes: original game has bot replacement
+            # Create a new bot game for the returning player to finish their session
+            game_id_str = info['game_id']
+            room_pw = info['room_pw']
+            if room_pw in rooms:
+                room = rooms[room_pw]
+                print(f"[Disconnect] {username} gets a bot to finish remaining rounds")
+                bot_types = room['settings'].get('allowed_bots', ['Random'])
+                if not bot_types: bot_types = ['Random']
+                bot_type = random.choice(bot_types)
+                sessions_list = room.get('sessions') or prison_sessions
+                session_start = info['session_at_disconnect']
+                if session_start >= len(sessions_list):
+                    session_start = len(sessions_list) - 1
+                bot_obj = create_bot(bot_type, False, sessions_list[session_start], room.get('settings', {}))
+
+                new_game_id = setup_game_state(room, username, f'Bot_{bot_type}', room_pw, True, bot_obj)
+                new_game = room['active'][new_game_id]
+                new_game['session'] = session_start
+                new_game['total'][username] = info['total_at_disconnect'].get(username, 0)
 
 @app.route('/check_active_game', methods=['POST'])
 def check_active_game():
@@ -2569,8 +2595,9 @@ def update_room_dd_split():
         db = get_db()
         db.execute('UPDATE prison_rooms SET dd_split_config = ? WHERE password = ?', (json.dumps(dd_config), password))
         db.commit()
-        if password in rooms:
-            rooms[password]['settings']['dd_split_config'] = dd_config
+        with game_lock:
+            if password in rooms:
+                rooms[password]['settings']['dd_split_config'] = dd_config
         return jsonify({'message': 'DD-split config updated'})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -2588,8 +2615,9 @@ def update_room_blocks():
         db = get_db()
         db.execute('UPDATE prison_rooms SET block_config = ? WHERE password = ?', (json.dumps(block_config), password))
         db.commit()
-        if password in rooms:
-            rooms[password]['settings']['block_config'] = block_config
+        with game_lock:
+            if password in rooms:
+                rooms[password]['settings']['block_config'] = block_config
         return jsonify({'message': 'Block config updated'})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -2607,8 +2635,9 @@ def update_room_disconnect_timeout():
         db = get_db()
         db.execute('UPDATE prison_rooms SET disconnect_timeout = ? WHERE password = ?', (int(timeout), password))
         db.commit()
-        if password in rooms:
-            rooms[password]['settings']['disconnect_timeout'] = int(timeout)
+        with game_lock:
+            if password in rooms:
+                rooms[password]['settings']['disconnect_timeout'] = int(timeout)
         return jsonify({'message': 'Disconnect timeout updated'})
     except Exception as e:
         return jsonify({'error': str(e)}), 500
@@ -2709,29 +2738,30 @@ def handle_connect():
 def handle_register(data):
     username = data.get('username')
     if username:
-        user_sockets[username] = request.sid
-        join_room(f'user_{username}')
-        print(f'[Socket] Registered {username} -> {request.sid} (joined user_{username})')
-        if username in disconnected_players:
-            handle_reconnection(username)
-        else:
-            sync_active_game_for_user(username)
+        with game_lock:
+            user_sockets[username] = request.sid
+            join_room(f'user_{username}')
+            print(f'[Socket] Registered {username} -> {request.sid} (joined user_{username})')
+            if username in disconnected_players:
+                handle_reconnection(username)
+            else:
+                sync_active_game_for_user(username)
         socketio.emit('admin_update', {'type': 'player_online_change'}, room='admin_room')
 
 @socketio.on('disconnect')
 def handle_disconnect():
     sid = request.sid
-    admin_sids.discard(sid)
-    username = None
-    for u, s in list(user_sockets.items()):
-        if s == sid:
-            username = u
-            del user_sockets[u]
-            break
-    if username:
-        print(f'[Socket] {username} disconnected')
-        socketio.emit('admin_update', {'type': 'player_online_change'}, room='admin_room')
-        with game_lock:
+    with game_lock:
+        admin_sids.discard(sid)
+        username = None
+        for u, s in list(user_sockets.items()):
+            if s == sid:
+                username = u
+                del user_sockets[u]
+                break
+        if username:
+            print(f'[Socket] {username} disconnected')
+            socketio.emit('admin_update', {'type': 'player_online_change'}, room='admin_room')
             game_info = find_active_game_for_user(username)
             if game_info:
                 game, gid, room, pw = game_info
@@ -3004,11 +3034,11 @@ def handle_leave_game(data):
 
 @socketio.on('admin_terminate_game')
 def handle_admin_terminate_game(data):
-    if request.sid not in admin_sids:
-        return
     password = data.get('password')
     game_id = data.get('game_id')
     with game_lock:
+        if request.sid not in admin_sids:
+            return
         if password in rooms and 'active' in rooms[password] and game_id in rooms[password]['active']:
             game = rooms[password]['active'][game_id]
             for p in game['players']:
