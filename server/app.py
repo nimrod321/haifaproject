@@ -98,7 +98,7 @@ def archive_input_file(filename, sessions_list, db=None):
     except Exception as e:
         print(f"[Archive Input] Error: {e}")
 
-game_lock = threading.Lock()
+game_lock = threading.RLock()
 
 import sys
 #sys.stdout = open('server_log.txt', 'a', encoding='utf-8')
