@@ -1865,6 +1865,118 @@ def check_round():
     
     return jsonify({'status': 'waiting'})
 
+pending_lock = threading.Lock()  # never acquire game_lock while holding this
+
+def _pending_file():
+    return os.path.join(get_storage_dir(), 'pending_writes.jsonl')
+
+def _insert_round_row(params):
+    db = get_db()
+    try:
+        db.execute('''INSERT INTO prison_games (game_id, trial, player1, player2, p1_choice, p2_choice, code, p1_points, p2_points, room_password, matrix_id, file_id, p1_system_id, p2_system_id, p1_class_code, p2_class_code, p1_anon_id, p2_anon_id, session_status, original_game_id, split_reason)
+                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
+                   tuple(params))
+        db.commit()
+    finally:
+        db.close()
+
+def _apply_game_done(d):
+    db = get_db()
+    try:
+        db.execute('UPDATE users SET session_counter = session_counter + 1 WHERE username IN (?, ?)', (d['player1'], d['player2']))
+        db.execute('''INSERT INTO class_leaderboard (class_code, room_password, username, total_score, sessions_played, last_game_score)
+                      VALUES (?, ?, ?, ?, 1, ?)
+                      ON CONFLICT(class_code, room_password, username)
+                      DO UPDATE SET total_score = total_score + excluded.total_score, sessions_played = sessions_played + 1, last_game_score = excluded.last_game_score, last_updated = CURRENT_TIMESTAMP''',
+                   (d['p1_cc'], d['room_pwd'], d['player1'], d['p1_total'], d['p1_total']))
+        if not d['is_bot']:
+            db.execute('''INSERT INTO class_leaderboard (class_code, room_password, username, total_score, sessions_played, last_game_score)
+                          VALUES (?, ?, ?, ?, 1, ?)
+                          ON CONFLICT(class_code, room_password, username)
+                          DO UPDATE SET total_score = total_score + excluded.total_score, sessions_played = sessions_played + 1, last_game_score = excluded.last_game_score, last_updated = CURRENT_TIMESTAMP''',
+                       (d['p2_cc'], d['room_pwd'], d['player2'], d['p2_total'], d['p2_total']))
+        db.commit()
+    finally:
+        db.close()
+
+def _spool_pending(kind, payload):
+    """Durably spool a failed write; never raises (the printed JSON is the last-resort record)."""
+    line = json.dumps({'kind': kind, 'payload': payload, 'ts': time.time()})
+    try:
+        with pending_lock:
+            with open(_pending_file(), 'a', encoding='utf-8') as f:
+                f.write(line + '\n')
+                f.flush()
+                os.fsync(f.fileno())
+        print(f"[DATA] {kind} write failed; spooled to pending_writes.jsonl: {line}", flush=True)
+    except Exception:
+        print(f"[DATA] CRITICAL: {kind} write NOT persisted: {line}", flush=True)
+
+def _replay_pending():
+    """Replay spooled writes; rewrites the journal atomically with what still fails."""
+    path = _pending_file()
+    with pending_lock:
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            return
+        with open(path, 'r', encoding='utf-8') as f:
+            lines = f.read().splitlines()
+    # DB work happens without pending_lock so spooling (done under game_lock) never waits on a slow DB
+    remaining = []
+    n_ok = 0
+    for i, line in enumerate(lines):
+        if not line.strip():
+            continue
+        try:
+            rec = json.loads(line)
+            kind = rec['kind']
+            payload = rec['payload']
+        except Exception:
+            remaining.append(line)  # unparseable: keep verbatim, never drop data
+            continue
+        try:
+            if kind == 'round':
+                db = get_db()
+                try:
+                    exists = db.execute('SELECT 1 FROM prison_games WHERE game_id=? AND trial=? AND player1=? AND player2=?',
+                                        (payload[0], payload[1], payload[2], payload[3])).fetchone()
+                finally:
+                    db.close()
+                if not exists:
+                    _insert_round_row(payload)
+            elif kind == 'done':
+                _apply_game_done(payload)
+            else:
+                remaining.append(line)
+                continue
+            n_ok += 1
+        except Exception:
+            traceback.print_exc()
+            remaining.extend(l for l in lines[i:] if l.strip())  # DB still failing: keep the rest for next pass
+            break
+    with pending_lock:
+        with open(path, 'r', encoding='utf-8') as f:
+            remaining.extend(f.read().splitlines()[len(lines):])  # lines spooled while we were replaying
+        tmp = path + '.tmp'
+        with open(tmp, 'w', encoding='utf-8', newline='') as f:
+            for line in remaining:
+                f.write(line + '\n')
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+        print(f"[DATA] Replayed {n_ok} pending writes, {len(remaining)} still pending", flush=True)
+
+def _safe_replay_pending():
+    try:
+        _replay_pending()
+    except Exception:
+        traceback.print_exc()
+
+def _pending_replay_loop():
+    _safe_replay_pending()
+    while True:
+        time.sleep(30)
+        _safe_replay_pending()
+
 def resolve_round(game, game_id, room):
     p1_choice = game['choices']['p1']
     p2_choice = game['choices']['p2']
@@ -1899,34 +2011,32 @@ def resolve_round(game, game_id, room):
     game['total'][player2] += p2_score
 
     # DB Log
-    db = None
     try:
-        db = get_db()
-        room_pwd = game.get('room', '')
-        mat_id = str(session.get('MATRIX_ID', ''))
-        file_id = str(session.get('SESSION_NUMBER', session.get('FILE_ID', '')))
-        # Get system IDs
         db2 = get_db()
-        p1_sid_row = db2.execute('SELECT system_id, anon_id FROM users WHERE username = ?', (player1,)).fetchone()
-        p2_sid_row = db2.execute('SELECT system_id, anon_id FROM users WHERE username = ?', (player2,)).fetchone()
-        db2.close()
-        p1_sys_id = p1_sid_row['system_id'] if p1_sid_row and p1_sid_row['system_id'] else player1
-        p2_sys_id = p2_sid_row['system_id'] if p2_sid_row and p2_sid_row['system_id'] else player2
-        p1_anon_id = p1_sid_row['anon_id'] if p1_sid_row and p1_sid_row['anon_id'] else player1
-        p2_anon_id = p2_sid_row['anon_id'] if p2_sid_row and p2_sid_row['anon_id'] else player2
-        
-        class_codes = game.get('class_codes', {})
-        p1_cc = class_codes.get(player1, '')
-        p2_cc = class_codes.get(player2, '')
-        
-        db.execute('''INSERT INTO prison_games (game_id, trial, player1, player2, p1_choice, p2_choice, code, p1_points, p2_points, room_password, matrix_id, file_id, p1_system_id, p2_system_id, p1_class_code, p2_class_code, p1_anon_id, p2_anon_id, session_status, original_game_id, split_reason)
-                      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
-                   (game_id, session_idx + 1, player1, player2, p1_choice, p2_choice, code, p1_score, p2_score, room_pwd, mat_id, file_id, p1_sys_id, p2_sys_id, p1_cc, p2_cc, p1_anon_id, p2_anon_id, game.get('session_status', 'normal'), game.get('original_game_id'), game.get('split_reason', '')))
-        db.commit()
-    except Exception as e:
-        print(f"[Game] DB Error: {e}")
-    finally:
-        if db: db.close()
+        try:
+            p1_sid_row = db2.execute('SELECT system_id, anon_id FROM users WHERE username = ?', (player1,)).fetchone()
+            p2_sid_row = db2.execute('SELECT system_id, anon_id FROM users WHERE username = ?', (player2,)).fetchone()
+        finally:
+            db2.close()
+    except Exception:
+        p1_sid_row = p2_sid_row = None
+    p1_sys_id = p1_sid_row['system_id'] if p1_sid_row and p1_sid_row['system_id'] else player1
+    p2_sys_id = p2_sid_row['system_id'] if p2_sid_row and p2_sid_row['system_id'] else player2
+    p1_anon_id = p1_sid_row['anon_id'] if p1_sid_row and p1_sid_row['anon_id'] else player1
+    p2_anon_id = p2_sid_row['anon_id'] if p2_sid_row and p2_sid_row['anon_id'] else player2
+
+    room_pwd = game.get('room', '')
+    mat_id = str(session.get('MATRIX_ID', ''))
+    file_id = str(session.get('SESSION_NUMBER', session.get('FILE_ID', '')))
+    class_codes = game.get('class_codes', {})
+    p1_cc = class_codes.get(player1, '')
+    p2_cc = class_codes.get(player2, '')
+    params = (game_id, session_idx + 1, player1, player2, p1_choice, p2_choice, code, p1_score, p2_score, room_pwd, mat_id, file_id, p1_sys_id, p2_sys_id, p1_cc, p2_cc, p1_anon_id, p2_anon_id, game.get('session_status', 'normal'), game.get('original_game_id'), game.get('split_reason', ''))
+    try:
+        _insert_round_row(params)
+    except Exception:
+        traceback.print_exc()
+        _spool_pending('round', list(params))
 
     # Bot Update
     if game.get('is_bot'):
@@ -1940,37 +2050,18 @@ def resolve_round(game, game_id, room):
     done = (game['session'] >= room['settings']['num_sessions'])
     
     if done:
-        db = None
+        done_data = {
+            'player1': player1, 'player2': player2,
+            'p1_cc': p1_cc, 'p2_cc': p2_cc,
+            'room_pwd': game.get('room', ''),
+            'p1_total': game['total'][player1], 'p2_total': game['total'][player2],
+            'is_bot': bool(game.get('is_bot')),
+        }
         try:
-            db = get_db()
-            db.execute('UPDATE users SET session_counter = session_counter + 1 WHERE username IN (?, ?)', (player1, player2))
-            
-            # Update Leaderboard
-            room_pwd = game.get('room', '')
-            class_codes = game.get('class_codes', {})
-            p1_cc = class_codes.get(player1, '')
-            p2_cc = class_codes.get(player2, '')
-            
-            p1_game_total = game['total'][player1]
-            p2_game_total = game['total'][player2]
-            db.execute('''INSERT INTO class_leaderboard (class_code, room_password, username, total_score, sessions_played, last_game_score) 
-                          VALUES (?, ?, ?, ?, 1, ?)
-                          ON CONFLICT(class_code, room_password, username) 
-                          DO UPDATE SET total_score = total_score + excluded.total_score, sessions_played = sessions_played + 1, last_game_score = excluded.last_game_score, last_updated = CURRENT_TIMESTAMP''',
-                       (p1_cc, room_pwd, player1, p1_game_total, p1_game_total))
-                       
-            if not game.get('is_bot'):
-                db.execute('''INSERT INTO class_leaderboard (class_code, room_password, username, total_score, sessions_played, last_game_score) 
-                              VALUES (?, ?, ?, ?, 1, ?)
-                              ON CONFLICT(class_code, room_password, username) 
-                              DO UPDATE SET total_score = total_score + excluded.total_score, sessions_played = sessions_played + 1, last_game_score = excluded.last_game_score, last_updated = CURRENT_TIMESTAMP''',
-                           (p2_cc, room_pwd, player2, p2_game_total, p2_game_total))
-            
-            db.commit()
-        except Exception as e:
-            print(f"[Game] Done update error: {e}")
-        finally:
-            if db: db.close()
+            _apply_game_done(done_data)
+        except Exception:
+            traceback.print_exc()
+            _spool_pending('done', done_data)
 
     # Prepare next round matrix
     next_p1_matrix = None
@@ -2038,6 +2129,13 @@ def ping():
         
     return jsonify({'status': 'ok'})
 
+@app.route('/healthz')
+def healthz():
+    if not game_lock.acquire(timeout=5):
+        return jsonify({'status': 'stuck'}), 503
+    game_lock.release()
+    return jsonify({'status': 'ok'})
+
 def _presence_tick(now):
     """One pass of the presence monitor; called with no lock held."""
     with game_lock:
@@ -2071,6 +2169,9 @@ def check_presence_timeouts():
 
 # Start background presence monitor
 threading.Thread(target=check_presence_timeouts, daemon=True).start()
+
+# Start background replay of spooled DB writes
+threading.Thread(target=_pending_replay_loop, daemon=True).start()
 
 def find_active_game_for_user(username):
     """Find an active game for a given username across all rooms."""

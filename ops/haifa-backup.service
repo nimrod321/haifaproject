@@ -1,0 +1,8 @@
+[Unit]
+Description=haifa hourly backup
+
+[Service]
+Type=oneshot
+User=ubuntu
+Group=ubuntu
+ExecStart=/home/ubuntu/haifa_project/venv/bin/python /home/ubuntu/haifa_project/ops/haifa-backup.py

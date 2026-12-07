@@ -1,0 +1,10 @@
+[Unit]
+Description=Run haifa watchdog every 30s
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

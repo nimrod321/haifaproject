@@ -1,0 +1,6 @@
+[Unit]
+Description=haifa health watchdog probe
+
+[Service]
+Type=oneshot
+ExecStart=/home/ubuntu/haifa_project/ops/haifa-watchdog.sh
