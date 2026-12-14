@@ -15,5 +15,10 @@ install -m 644 ops/haifa-watchdog.service ops/haifa-watchdog.timer \
 mkdir -p /home/ubuntu/haifa_backups
 chown ubuntu:ubuntu /home/ubuntu/haifa_backups
 
+install -D -m 644 ops/apt-daily-upgrade-haifa.conf /etc/systemd/system/apt-daily-upgrade.timer.d/haifa.conf
+install -D -m 644 ops/journald-haifa.conf /etc/systemd/journald.conf.d/haifa.conf
+systemctl restart systemd-journald
+
 systemctl daemon-reload
 systemctl enable --now haifa-watchdog.timer haifa-backup.timer
+systemctl restart apt-daily-upgrade.timer
