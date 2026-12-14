@@ -25,7 +25,7 @@ fi
 fails=$(cat "$FAILS_FILE" 2>/dev/null || echo 0)
 fails=$((fails + 1))
 echo "$fails" > "$FAILS_FILE"
-logger -t haifa-watchdog "healthz failed (${fails}/${MAX_FAILS})"
+logger -p user.warning -t haifa-watchdog "healthz failed (${fails}/${MAX_FAILS})"
 
 if [ "$fails" -ge "$MAX_FAILS" ]; then
     pid=$(systemctl show -p MainPID --value haifa 2>/dev/null || echo 0)
@@ -34,9 +34,9 @@ if [ "$fails" -ge "$MAX_FAILS" ]; then
         timeout 30 "$PYSPY" dump --pid "$pid" > "$DUMP_DIR/dump-${ts}.txt" 2>&1
     fi
     if [ "$DRY_RUN" = "1" ]; then
-        logger -t haifa-watchdog "DRY_RUN: would restart haifa"
+        logger -p user.warning -t haifa-watchdog "DRY_RUN: would restart haifa"
     else
-        logger -t haifa-watchdog "restarting haifa"
+        logger -p user.warning -t haifa-watchdog "restarting haifa"
         systemctl restart haifa
     fi
     echo 0 > "$FAILS_FILE"

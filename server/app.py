@@ -16,6 +16,8 @@ from datetime import datetime, timedelta
 from game_bots import create_bot
 import csv
 import io
+import shutil
+import logging
 from itsdangerous import URLSafeTimedSerializer
 
 def load_env_file(path):
@@ -116,7 +118,13 @@ app.config.update(
 from flask_socketio import SocketIO, emit, join_room, leave_room
 socketio = SocketIO(app, cors_allowed_origins='*', async_mode='threading')
 
+class _SkipHealthzLog(logging.Filter):
+    def filter(self, record):
+        return '/healthz' not in record.getMessage()
+logging.getLogger('werkzeug').addFilter(_SkipHealthzLog())
+
 DATABASE = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'games.db')
+DISK_CRITICAL_PERCENT = 90
 
 def get_db():
     # Adding a timeout for PythonAnywhere stability
@@ -2135,6 +2143,16 @@ def healthz():
         return jsonify({'status': 'stuck'}), 503
     game_lock.release()
     return jsonify({'status': 'ok'})
+
+@app.route('/admin_disk_status', methods=['GET'])
+@admin_required
+def admin_disk_status():
+    du = shutil.disk_usage(os.path.dirname(DATABASE))
+    used_percent = round(du.used / (du.used + du.free) * 100, 1)  # matches df's Use%
+    return jsonify({'used_percent': used_percent,
+                    'free_gb': round(du.free / 1e9, 1),
+                    'total_gb': round(du.total / 1e9, 1),
+                    'critical': used_percent >= DISK_CRITICAL_PERCENT})
 
 def _presence_tick(now):
     """One pass of the presence monitor; called with no lock held."""

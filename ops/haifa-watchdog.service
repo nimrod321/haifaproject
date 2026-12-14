@@ -3,4 +3,5 @@ Description=haifa health watchdog probe
 
 [Service]
 Type=oneshot
+LogLevelMax=notice
 ExecStart=/home/ubuntu/haifa_project/ops/haifa-watchdog.sh
